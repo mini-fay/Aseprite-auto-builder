@@ -1,21 +1,14 @@
 name: Build and release Aseprite
 
-# How this workflow behaves depends on where it runs:
-#   - In a fork: builds each new Aseprite version once and publishes it as a release.
-#     Whether a version was already built is decided by its git tag, which stays behind
-#     when the release is deleted, so deleting the release does not trigger a rebuild.
-#   - In the original repo (UPSTREAM_REPO): only verifies that the build still works.
-#     Nothing is uploaded; the result is written to a README badge.
-
 on:
   push:
     branches:
       - main
     paths:
-      - '.github/workflows/build-aseprite.yml'  # Only trigger when this workflow file changes
+      - '.github/workflows/build-aseprite.yml'
   schedule:
-    - cron: '0 8 * * *' # Check once daily at UTC 8:00
-  workflow_dispatch:       # Keep manual trigger
+    - cron: '0 8 * * *'
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -28,7 +21,7 @@ env:
   SKIA_VERSION: m124-08a5439a6b
   UPSTREAM_REPO: bonorca/Aseprite-auto-builder
   BADGE_FILE: .github/badges/verified.json
-  REVERIFY_DAYS: 7         # Upstream only: rebuild the same version this often to catch breakage
+  REVERIFY_DAYS: 7
 
 jobs:
   check-new-release:
@@ -63,12 +56,10 @@ jobs:
           TAG: ${{ steps.aseprite-link.outputs.release-tag }}
         run: |
           if [ "$GITHUB_REPOSITORY" = "$UPSTREAM_REPO" ]; then
-            # Verify mode. Badge file looks like {"version":"v1.3.16","date":"2026-11-23"}.
             LAST_TAG=$(jq -r '.version // ""' "$BADGE_FILE" 2>/dev/null || true)
             LAST_DATE=$(jq -r '.date // ""' "$BADGE_FILE" 2>/dev/null || true)
             AGE_DAYS=$(( ( $(date -u +%s) - $(date -u -d "${LAST_DATE:-1970-01-01}" +%s 2>/dev/null || echo 0) ) / 86400 ))
             echo "Last verified: ${LAST_TAG:-never} on ${LAST_DATE:-never} (${AGE_DAYS} days ago)"
-
             if [ "$GITHUB_EVENT_NAME" != "schedule" ]; then
               echo "Triggered by $GITHUB_EVENT_NAME, will verify."
               SHOULD_BUILD=true
@@ -83,7 +74,6 @@ jobs:
               SHOULD_BUILD=false
             fi
           else
-            # Release mode. The tag survives when the user deletes the release.
             if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" > /dev/null 2>&1; then
               echo "Tag $TAG already exists, $TAG was built before. Skipping."
               SHOULD_BUILD=false
@@ -105,18 +95,34 @@ jobs:
       TAG: ${{ needs.check-new-release.outputs.release-tag }}
     steps:
       - uses: actions/checkout@v4
+
       - name: Clone Aseprite
         shell: bash
         run: |
           git clone --recurse-submodules -j8 https://github.com/aseprite/aseprite --branch "$TAG"
+
       - name: Install Skia
         working-directory: aseprite
         shell: bash
         run: |
           curl -L -o Skia-Windows-Release-x64.zip https://github.com/aseprite/skia/releases/download/${{ env.SKIA_VERSION }}/Skia-Windows-Release-x64.zip
           powershell -Command "Expand-Archive -Path 'Skia-Windows-Release-x64.zip' -DestinationPath 'skia' -Force"
-      - uses: aseprite/get-ninja@main
+
+      # ✅ 替换 aseprite/get-ninja：手动安装 Ninja，避免 unzip 问题
+      - name: Install Ninja manually
+        shell: pwsh
+        run: |
+          $url = "https://github.com/ninja-build/ninja/releases/latest/download/ninja-win.zip"
+          $zip = "$env:RUNNER_TEMP\ninja-win.zip"
+          $dest = "$env:RUNNER_TEMP\ninja"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          "Ninja installed to: $dest"
+          # 将 Ninja 加入 PATH，供后续步骤使用
+          "$dest" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
       - uses: ilammy/msvc-dev-cmd@v1
+
       - name: Generating Makefiles
         shell: bash
         working-directory: aseprite
@@ -130,14 +136,17 @@ jobs:
             -DSKIA_DIR=$(realpath skia) \
             -DOPENSSL_USE_STATIC_LIBS=ON \
             -DSKIA_LIBRARY_DIR=$(realpath skia/out/Release-x64)
+
       - name: Compiling
         shell: bash
         working-directory: aseprite/build
         run: ninja
+
       - name: Clean up build folder
         working-directory: aseprite/build/bin
         shell: bash
         run: find . -mindepth 1 ! \( -name 'aseprite.exe' -o -name 'data' -prune \) -exec rm -rf {} +
+
       - name: Smoke test
         working-directory: aseprite/build/bin
         shell: bash
@@ -149,16 +158,17 @@ jobs:
         if: github.repository != env.UPSTREAM_REPO
         working-directory: aseprite/build/bin
         run: echo '# This file is here so Aseprite behaves as a portable program' > aseprite.ini
+
       - name: Create release zip
         if: github.repository != env.UPSTREAM_REPO
         working-directory: aseprite/build/bin
         run: 7z -tzip a Aseprite-${{ env.TAG }}-Windows.zip *
+
       - name: Publish release
         if: github.repository != env.UPSTREAM_REPO
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        # Created only after a successful build, so the tag existing means the build succeeded.
         run: |
           gh release create "$TAG" "aseprite/build/bin/Aseprite-$TAG-Windows.zip" \
             --repo "$GITHUB_REPOSITORY" \
@@ -171,7 +181,6 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$(dirname "$BADGE_FILE")"
-          # Read by the shields.io dynamic JSON badges in the README.
           printf '{"version":"%s","date":"%s"}\n' "$TAG" "$(date -u +%F)" > "$BADGE_FILE"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
